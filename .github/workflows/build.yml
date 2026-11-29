@@ -36,8 +36,9 @@ jobs:
         run: |
           mkdir -p package/mods package/wallshad
           cp libs/armeabi-v7a/libVCWallLight.so package/mods/
-          cp wallshad/coronaheadlightline.png package/wallshad/
-          cp README.md package/
+          if [ -f wallshad/coronaheadlightline.png ]; then cp wallshad/coronaheadlightline.png package/wallshad/; fi
+          if [ -f coronaheadlightline.png ]; then cp coronaheadlightline.png package/wallshad/; fi
+          if [ -f README.md ]; then cp README.md package/; fi
 
       - name: Upload
         uses: actions/upload-artifact@v4
