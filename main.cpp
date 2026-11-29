@@ -155,6 +155,7 @@ static KeyDef g_keys2[] = {
     K_INT("VC",        "SwapRB",        swapRB,       "set 1 if the png colours look wrong (red/blue swapped)"),
     K_INT("VC",        "AutoQuality",   autoQuality,  "1 = lower the ray count automatically when the game gets slow"),
     K_FLT("VC",        "MaxBuildMs",    maxBuildMs,   "AutoQuality target: CPU ms per update"),
+    K_INT("VC",        "SkipDraw",      skipDraw,     "1 = build lights but do not draw them (for crash testing)"),
     K_INT("VC",        "Debug",         debug,        "1 = write extra info into VCWallLight.log"),
 };
 static const int NKEYS = (int)(sizeof(g_keys2) / sizeof(g_keys2[0]));
@@ -438,26 +439,40 @@ static void InitTexture() {
 
 // ============================================================ drawing
 static void DrawQuads() {
-    if (!g_qb.quads || !g_tex) return;
+    if (!g_qb.quads || !g_tex || g_cfg.skipDraw) return;
+    static int calls = 0;
+    const bool trace = calls < 4;            // log every step of the first draws (crash hunting)
+    calls++;
     void* raster = *(void**)g_tex;
+    if (trace) Log("draw#%d: tex=%p raster=%p quads=%d verts=%p idx=%p", calls, g_tex, raster, g_qb.quads, (void*)g_qb.verts, (void*)g_qb.idx);
     if (!raster) return;
     int oZT = 0, oZW = 0, oSrc = 0, oDst = 0, oVA = 0, oCull = 0; void* oRas = nullptr;
+    if (trace) Log("draw: RenderStateGet");
     g_RSGet(RS_ZTEST, &oZT); g_RSGet(RS_ZWRITE, &oZW); g_RSGet(RS_SRC, &oSrc); g_RSGet(RS_DST, &oDst);
     g_RSGet(RS_VALPHA, &oVA); g_RSGet(RS_CULL, &oCull); g_RSGet(RS_RASTER, &oRas);
+    if (trace) Log("draw: old states z=%d zw=%d src=%d dst=%d va=%d cull=%d ras=%p", oZT, oZW, oSrc, oDst, oVA, oCull, oRas);
 
+    if (trace) Log("draw: RenderStateSet");
     g_RSSet(RS_RASTER, raster);
     g_RSSet(RS_ZTEST, (void*)1); g_RSSet(RS_ZWRITE, (void*)0);
     g_RSSet(RS_SRC, (void*)(intptr_t)BLEND_SRCALPHA); g_RSSet(RS_DST, (void*)(intptr_t)BLEND_ONE);
     g_RSSet(RS_VALPHA, (void*)1); g_RSSet(RS_CULL, (void*)(intptr_t)CULL_NONE);
 
-    if (g_Transform(g_qb.verts, (unsigned)g_qb.quads * 4, nullptr, IM3D_VERTEXUV)) {
+    if (trace) Log("draw: RwIm3DTransform");
+    void* tv = g_Transform(g_qb.verts, (unsigned)g_qb.quads * 4, nullptr, IM3D_VERTEXUV);
+    if (trace) Log("draw: transform returned %p", tv);
+    if (tv) {
+        if (trace) Log("draw: RwIm3DRenderIndexedPrimitive");
         g_Render(PRIM_TRILIST, g_qb.idx, g_qb.quads * 6);
+        if (trace) Log("draw: RwIm3DEnd");
         g_End();
     }
+    if (trace) Log("draw: restore states");
     g_RSSet(RS_RASTER, oRas);
     g_RSSet(RS_ZTEST, (void*)(intptr_t)oZT); g_RSSet(RS_ZWRITE, (void*)(intptr_t)oZW);
     g_RSSet(RS_SRC, (void*)(intptr_t)oSrc); g_RSSet(RS_DST, (void*)(intptr_t)oDst);
     g_RSSet(RS_VALPHA, (void*)(intptr_t)oVA); g_RSSet(RS_CULL, (void*)(intptr_t)oCull);
+    if (trace) Log("draw#%d: done", calls);
 }
 
 static void Coronas_hook() {
