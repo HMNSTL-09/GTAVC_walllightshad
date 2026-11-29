@@ -52,6 +52,7 @@ struct Config {
     int   autoQuality      = 1;     // lower ray count automatically if frame time grows
     float maxBuildMs       = 3.0f;  // target CPU time per update (ms)
     int   debug            = 0;
+    int   skipDraw         = 0;     // 1 = do not draw (testing)
 };
 
 // ------------------------------------------------------------------ data
