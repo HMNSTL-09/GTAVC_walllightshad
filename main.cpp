@@ -14,6 +14,9 @@
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
+#include <signal.h>
+#include <setjmp.h>
+#include <ucontext.h>
 #ifdef __ANDROID__
 #include <android/log.h>
 #else
@@ -256,7 +259,7 @@ static MatLayout g_mat = {0, 0};
 static int g_matFail = 0, g_matTries = 0;
 static void* g_tex = nullptr;           // texture used for drawing
 static float g_texMean = 0.30f;
-static bool g_texInit = false;
+static bool g_texInit = false; static bool g_usingCustom = false;
 static float g_quality = 1.0f; static double g_msAvg = 0;
 static int g_losCalls = 0, g_losHits = 0, g_totalQuadsBuilt = 0, g_beamsSeen = 0;
 static int g_nOff = -1, g_badHits = 0;
@@ -418,15 +421,9 @@ static void* LoadCustomTexture(const char* path, float* meanOut) {
     return tex;
 }
 
-static void InitTexture() {
-    g_texInit = true;
-    if (g_cfg.useCustomTexture) {
-        char path[700]; snprintf(path, sizeof path, "%s/coronaheadlightline.png", g_wallDir);   // ONLY this exact name
-        g_tex = LoadCustomTexture(path, &g_texMean);
-        if (g_tex) return;
-    }
-    // fallback: the game's own "coronaheadlightline" corona texture
-    if (!g_gpCoronaTexture) { Log("ERROR: gpCoronaTexture not found"); return; }
+static void UseGameTexture() {
+    g_usingCustom = false;
+    if (!g_gpCoronaTexture) { Log("ERROR: gpCoronaTexture not found"); g_tex = nullptr; return; }
     int headIdx = -1;
     for (int i = 0; i < 9; i++) {
         void* t = g_gpCoronaTexture[i]; char nm[33];
@@ -437,42 +434,98 @@ static void InitTexture() {
     Log("using game texture index %d (%p)", idx, g_tex);
 }
 
+static void InitTexture() {
+    g_texInit = true;
+    if (g_cfg.useCustomTexture) {
+        char path[700]; snprintf(path, sizeof path, "%s/coronaheadlightline.png", g_wallDir);   // ONLY this exact name
+        g_tex = LoadCustomTexture(path, &g_texMean);
+        if (g_tex) { g_usingCustom = true; return; }
+    }
+    UseGameTexture();
+}
+
 // ============================================================ drawing
+// ---- crash guard: a fault inside the renderer is caught, logged and survived
+static sigjmp_buf g_jb; static volatile sig_atomic_t g_guard = 0;
+static volatile uintptr_t g_faultPC = 0, g_faultAddr = 0; static volatile int g_faultSig = 0;
+static struct sigaction g_oldSegv, g_oldBus;
+static void FaultHandler(int sig, siginfo_t* si, void* ctx) {
+    if (g_guard) {
+        g_faultSig = sig; g_faultAddr = (uintptr_t)si->si_addr;
+#ifdef __arm__
+        g_faultPC = (uintptr_t)((ucontext_t*)ctx)->uc_mcontext.arm_pc;
+#else
+        (void)ctx;
+#endif
+        g_guard = 0; siglongjmp(g_jb, 1);
+    }
+    sigaction(sig, sig == SIGSEGV ? &g_oldSegv : &g_oldBus, nullptr);   // not ours: give back to the old handler
+}
+static void GuardBegin() {
+    struct sigaction sa; memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = FaultHandler; sa.sa_flags = SA_SIGINFO | SA_NODEFER; sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, &g_oldSegv); sigaction(SIGBUS, &sa, &g_oldBus);
+    g_guard = 1;
+}
+static void GuardEnd() { g_guard = 0; sigaction(SIGSEGV, &g_oldSegv, nullptr); sigaction(SIGBUS, &g_oldBus, nullptr); }
+
+static volatile int g_stage = 0;
+static int s_oZT, s_oZW, s_oSrc, s_oDst, s_oVA, s_oCull; static void* s_oRas;
+
+static void RestoreStates() {
+    if (g_stage == 9 || g_stage == 10) g_End();
+    g_RSSet(RS_RASTER, s_oRas);
+    g_RSSet(RS_ZTEST, (void*)(intptr_t)s_oZT); g_RSSet(RS_ZWRITE, (void*)(intptr_t)s_oZW);
+    g_RSSet(RS_SRC, (void*)(intptr_t)s_oSrc); g_RSSet(RS_DST, (void*)(intptr_t)s_oDst);
+    g_RSSet(RS_VALPHA, (void*)(intptr_t)s_oVA); g_RSSet(RS_CULL, (void*)(intptr_t)s_oCull);
+}
+
+static void DrawInner(void* raster, bool trace) {
+    g_stage = 0;
+    g_RSGet(RS_ZTEST, &s_oZT); g_RSGet(RS_ZWRITE, &s_oZW); g_RSGet(RS_SRC, &s_oSrc); g_RSGet(RS_DST, &s_oDst);
+    g_RSGet(RS_VALPHA, &s_oVA); g_RSGet(RS_CULL, &s_oCull); g_RSGet(RS_RASTER, &s_oRas);
+    g_stage = 1; g_RSSet(RS_RASTER, raster);
+    g_stage = 2; g_RSSet(RS_ZTEST, (void*)1);
+    g_stage = 3; g_RSSet(RS_ZWRITE, (void*)0);
+    g_stage = 4; g_RSSet(RS_SRC, (void*)(intptr_t)BLEND_SRCALPHA);
+    g_stage = 5; g_RSSet(RS_DST, (void*)(intptr_t)BLEND_ONE);
+    g_stage = 6; g_RSSet(RS_VALPHA, (void*)1);
+    g_stage = 7; g_RSSet(RS_CULL, (void*)(intptr_t)CULL_NONE);
+    g_stage = 8; void* tv = g_Transform(g_qb.verts, (unsigned)g_qb.quads * 4, nullptr, IM3D_VERTEXUV);
+    if (tv) {
+        g_stage = 9;  g_Render(PRIM_TRILIST, g_qb.idx, g_qb.quads * 6);
+        g_stage = 10; g_End();
+    }
+    g_stage = 11; RestoreStates();
+    g_stage = 12;
+    (void)trace;
+}
+
+static int g_drawFaults = 0;
+static void OnDrawFault() {
+    g_drawFaults++;
+    Dl_info di; memset(&di, 0, sizeof di);
+    bool ok = g_faultPC && dladdr((void*)g_faultPC, &di);
+    Log("!! FAULT #%d while drawing: stage=%d signal=%d addr=0x%lx pc=0x%lx (%s +0x%lx)", g_drawFaults, (int)g_stage, g_faultSig,
+        (unsigned long)g_faultAddr, (unsigned long)g_faultPC, ok && di.dli_fname ? di.dli_fname : "?",
+        ok ? (unsigned long)(g_faultPC - (uintptr_t)di.dli_fbase) : 0UL);
+    if (g_stage >= 2) {                                   // try to put the renderer back
+        GuardBegin();
+        if (sigsetjmp(g_jb, 1) == 0) { RestoreStates(); GuardEnd(); } else { GuardEnd(); Log("!! restoring states faulted too"); }
+    }
+    if (g_usingCustom && g_gpCoronaTexture) { Log("-> switching to the game's own texture"); UseGameTexture(); }
+    else if (g_drawFaults >= 3) { Log("-> drawing disabled (plugin keeps the game running)"); g_cfg.skipDraw = 1; }
+}
+
 static void DrawQuads() {
     if (!g_qb.quads || !g_tex || g_cfg.skipDraw) return;
-    static int calls = 0;
-    const bool trace = calls < 4;            // log every step of the first draws (crash hunting)
-    calls++;
     void* raster = *(void**)g_tex;
-    if (trace) Log("draw#%d: tex=%p raster=%p quads=%d verts=%p idx=%p", calls, g_tex, raster, g_qb.quads, (void*)g_qb.verts, (void*)g_qb.idx);
+    static int calls = 0; calls++;
+    if (calls <= 3) Log("draw#%d: tex=%p raster=%p quads=%d custom=%d", calls, g_tex, raster, g_qb.quads, (int)g_usingCustom);
     if (!raster) return;
-    int oZT = 0, oZW = 0, oSrc = 0, oDst = 0, oVA = 0, oCull = 0; void* oRas = nullptr;
-    if (trace) Log("draw: RenderStateGet");
-    g_RSGet(RS_ZTEST, &oZT); g_RSGet(RS_ZWRITE, &oZW); g_RSGet(RS_SRC, &oSrc); g_RSGet(RS_DST, &oDst);
-    g_RSGet(RS_VALPHA, &oVA); g_RSGet(RS_CULL, &oCull); g_RSGet(RS_RASTER, &oRas);
-    if (trace) Log("draw: old states z=%d zw=%d src=%d dst=%d va=%d cull=%d ras=%p", oZT, oZW, oSrc, oDst, oVA, oCull, oRas);
-
-    if (trace) Log("draw: RenderStateSet");
-    g_RSSet(RS_RASTER, raster);
-    g_RSSet(RS_ZTEST, (void*)1); g_RSSet(RS_ZWRITE, (void*)0);
-    g_RSSet(RS_SRC, (void*)(intptr_t)BLEND_SRCALPHA); g_RSSet(RS_DST, (void*)(intptr_t)BLEND_ONE);
-    g_RSSet(RS_VALPHA, (void*)1); g_RSSet(RS_CULL, (void*)(intptr_t)CULL_NONE);
-
-    if (trace) Log("draw: RwIm3DTransform");
-    void* tv = g_Transform(g_qb.verts, (unsigned)g_qb.quads * 4, nullptr, IM3D_VERTEXUV);
-    if (trace) Log("draw: transform returned %p", tv);
-    if (tv) {
-        if (trace) Log("draw: RwIm3DRenderIndexedPrimitive");
-        g_Render(PRIM_TRILIST, g_qb.idx, g_qb.quads * 6);
-        if (trace) Log("draw: RwIm3DEnd");
-        g_End();
-    }
-    if (trace) Log("draw: restore states");
-    g_RSSet(RS_RASTER, oRas);
-    g_RSSet(RS_ZTEST, (void*)(intptr_t)oZT); g_RSSet(RS_ZWRITE, (void*)(intptr_t)oZW);
-    g_RSSet(RS_SRC, (void*)(intptr_t)oSrc); g_RSSet(RS_DST, (void*)(intptr_t)oDst);
-    g_RSSet(RS_VALPHA, (void*)(intptr_t)oVA); g_RSSet(RS_CULL, (void*)(intptr_t)oCull);
-    if (trace) Log("draw#%d: done", calls);
+    GuardBegin();
+    if (sigsetjmp(g_jb, 1) == 0) { DrawInner(raster, calls <= 3); GuardEnd(); if (calls <= 3) Log("draw#%d: ok", calls); }
+    else { GuardEnd(); OnDrawFault(); }
 }
 
 static void Coronas_hook() {
